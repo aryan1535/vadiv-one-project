@@ -1,0 +1,1136 @@
+// VADIV ONE database schema
+// Conventions:
+//  * All money is stored as integer PAISE (Int). ₹1 = 100. Never floats for money.
+//  * All timestamps are stored in UTC; the UI displays Asia/Kolkata.
+//  * "Enum-like" fields are Strings; allowed values live in src/lib/constants.ts.
+//  * Inventory and financial history is never hard-deleted.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────── Organization & locations ─────────────────────────
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  legalName String?
+  gstin     String?
+  address   String?
+  website   String?
+  createdAt DateTime @default(now())
+}
+
+model Region {
+  id         String      @id @default(cuid())
+  name       String      @unique
+  locations  Location[]
+  franchises Franchise[]
+  users      User[]
+}
+
+model Location {
+  id           String    @id @default(cuid())
+  code         String    @unique // short code used in invoice numbers, e.g. JLN
+  name         String
+  type         String // CORPORATE_OFFICE | MANUFACTURING | CENTRAL_WAREHOUSE | REGIONAL_WAREHOUSE | COMPANY_STORE | FRANCHISE_STORE
+  address      String?
+  city         String?
+  state        String?
+  pincode      String?
+  phone        String?
+  email        String?
+  managerName  String?
+  capacity     Int? // pairs
+  status       String    @default("ACTIVE") // ACTIVE | INACTIVE
+  openingDate  DateTime?
+  hours        String?
+  monthlyTarget Int      @default(0) // paise
+  regionId     String?
+  region       Region?   @relation(fields: [regionId], references: [id])
+  franchiseId  String?   @unique
+  franchise    Franchise? @relation(fields: [franchiseId], references: [id])
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  bins           Bin[]
+  stock          StockLevel[]
+  transactions   InventoryTransaction[]
+  users          User[]
+  employees      Employee[]
+  sales          Sale[]
+  transfersOut   StockTransfer[] @relation("TransferFrom")
+  transfersIn    StockTransfer[] @relation("TransferTo")
+  purchaseOrders PurchaseOrder[]
+  expenses       Expense[]
+  stockCounts    StockCount[]
+  journalEntries JournalEntry[]
+  cashShifts     CashShift[]
+
+  @@index([type])
+}
+
+model Bin {
+  id         String       @id @default(cuid())
+  locationId String
+  location   Location     @relation(fields: [locationId], references: [id])
+  code       String // e.g. A-01-02-03
+  zone       String
+  rack       String
+  shelf      String
+  capacity   Int          @default(100)
+  stock      StockLevel[]
+
+  @@unique([locationId, code])
+}
+
+// ───────────────────────── Users, roles, security ─────────────────────────
+
+model Role {
+  id          String  @id @default(cuid())
+  name        String  @unique
+  description String?
+  permissions String // JSON array of permission strings, e.g. ["inventory.view"] or ["*"]
+  scope       String  @default("ALL") // ALL | REGION | LOCATION
+  isSystem    Boolean @default(false)
+  users       User[]
+}
+
+model User {
+  id                 String    @id @default(cuid())
+  name               String
+  email              String    @unique
+  passwordHash       String
+  roleId             String
+  role               Role      @relation(fields: [roleId], references: [id])
+  locationId         String?
+  location           Location? @relation(fields: [locationId], references: [id])
+  regionId           String?
+  region             Region?   @relation(fields: [regionId], references: [id])
+  active             Boolean   @default(true)
+  failedLogins       Int       @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  lowStockAckAt      DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  sessions      Session[]
+  auditLogs     AuditLog[]
+  notifReads    NotificationRead[]
+  employee      Employee?
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model LoginEvent {
+  id        String   @id @default(cuid())
+  userId    String?
+  email     String
+  success   Boolean
+  reason    String?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([email, createdAt])
+}
+
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  action    String // CREATE | UPDATE | DELETE | APPROVE | LOGIN | ...
+  entity    String
+  entityId  String?
+  summary   String
+  data      String? // JSON
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+}
+
+model SystemSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model Counter {
+  key   String @id // e.g. INV/JLN/2026-27
+  value Int    @default(0)
+}
+
+// ───────────────────────── Products & SKUs ─────────────────────────
+
+model Category {
+  id       String     @id @default(cuid())
+  name     String     @unique
+  code     String     @unique // 3 letters used in SKUs, e.g. LOA
+  parentId String?
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+  promotions Promotion[]
+}
+
+model TaxClass {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  hsnCode   String?
+  rateLow   Int // percent, applied when unit price <= threshold
+  rateHigh  Int // percent, applied when unit price > threshold
+  threshold Int // paise; set equal to a huge value for a flat rate
+  note      String?
+  products  Product[]
+}
+
+model Product {
+  id              String    @id @default(cuid())
+  code            String    @unique // design code used in SKU, e.g. SIG
+  name            String
+  brand           String    @default("Vadiv")
+  categoryId      String
+  category        Category  @relation(fields: [categoryId], references: [id])
+  subcategory     String?
+  designName      String?
+  modelNumber     String?
+  description     String?
+  material        String?
+  gender          String    @default("MEN")
+  collection      String?
+  season          String?
+  style           String?
+  costPrice       Int // paise, manufacturing / purchase cost per pair
+  mrp             Int
+  sellingPrice    Int
+  wholesalePrice  Int // franchise price
+  dealerPrice     Int
+  discountEligible Boolean  @default(true)
+  taxClassId      String
+  taxClass        TaxClass  @relation(fields: [taxClassId], references: [id])
+  supplierId      String?
+  supplier        Supplier? @relation(fields: [supplierId], references: [id])
+  manufacturer    String?   @default("Vadiv Footwear (in-house)")
+  imageUrl        String?
+  status          String    @default("ACTIVE") // DRAFT | ACTIVE | DISCONTINUED | ARCHIVED
+  launchDate      DateTime?
+  discontinueDate DateTime?
+  minStock        Int       @default(2) // per variant per store default
+  reorderQty      Int       @default(6)
+  leadTimeDays    Int       @default(14)
+  weightGrams     Int?
+  dimensions      String?
+  warranty        String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  variants         ProductVariant[]
+  bom              BomItem[]
+  productionOrders ProductionOrder[]
+  promotions       Promotion[]
+
+  @@index([categoryId])
+  @@index([status])
+}
+
+model ProductVariant {
+  id           String   @id @default(cuid())
+  productId    String
+  product      Product  @relation(fields: [productId], references: [id])
+  colour       String
+  size         String // UK size, e.g. "8"
+  sku          String   @unique
+  barcode      String   @unique // internal Code 128 value (NOT a GS1 GTIN)
+  mrp          Int? // overrides product price when set
+  sellingPrice Int?
+  costPrice    Int?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  stock            StockLevel[]
+  transactions     InventoryTransaction[]
+  saleItems        SaleItem[]
+  transferItems    StockTransferItem[]
+  countItems       StockCountItem[]
+  poItems          PurchaseOrderItem[]
+  returnItems      ReturnItem[]
+  productionItems  ProductionOrderItem[]
+  forecastItems    ForecastItem[]
+
+  @@unique([productId, colour, size])
+}
+
+// ───────────────────────── Inventory ─────────────────────────
+
+model StockLevel {
+  id         String         @id @default(cuid())
+  variantId  String
+  variant    ProductVariant @relation(fields: [variantId], references: [id])
+  locationId String
+  location   Location       @relation(fields: [locationId], references: [id])
+  onHand     Int            @default(0) // sellable physical stock
+  reserved   Int            @default(0) // held for transfers / orders (subset of onHand)
+  damaged    Int            @default(0)
+  quarantine Int            @default(0) // returns pending inspection
+  minLevel   Int? // overrides product.minStock for this location
+  binId      String?
+  bin        Bin?           @relation(fields: [binId], references: [id])
+  updatedAt  DateTime       @updatedAt
+
+  @@unique([variantId, locationId])
+  @@index([locationId])
+}
+
+// Immutable ledger. Rows are only ever inserted.
+model InventoryTransaction {
+  id           String         @id @default(cuid())
+  type         String // GOODS_RECEIPT | TRANSFER_OUT | TRANSFER_IN | POS_SALE | CUSTOMER_RETURN | ADJUSTMENT | CYCLE_COUNT | DAMAGE | PRODUCTION_RECEIPT | RESERVE | RELEASE | INSPECTION
+  variantId    String
+  variant      ProductVariant @relation(fields: [variantId], references: [id])
+  locationId   String
+  location     Location       @relation(fields: [locationId], references: [id])
+  bucket       String         @default("ON_HAND") // ON_HAND | RESERVED | DAMAGED | QUARANTINE
+  quantity     Int // signed change
+  balanceAfter Int
+  unitCost     Int            @default(0)
+  refType      String?
+  refId        String?
+  reason       String?
+  userId       String?
+  createdAt    DateTime       @default(now())
+
+  @@index([variantId, locationId, createdAt])
+  @@index([locationId, createdAt])
+  @@index([refType, refId])
+}
+
+model StockTransfer {
+  id             String              @id @default(cuid())
+  number         String              @unique
+  type           String              @default("TRANSFER") // TRANSFER | REPLENISHMENT
+  fromLocationId String
+  fromLocation   Location            @relation("TransferFrom", fields: [fromLocationId], references: [id])
+  toLocationId   String
+  toLocation     Location            @relation("TransferTo", fields: [toLocationId], references: [id])
+  status         String              @default("REQUESTED") // REQUESTED | APPROVED | DISPATCHED | RECEIVED | REJECTED | CANCELLED
+  notes          String?
+  trackingRef    String?
+  requestedById  String?
+  approvedById   String?
+  createdAt      DateTime            @default(now())
+  approvedAt     DateTime?
+  dispatchedAt   DateTime?
+  receivedAt     DateTime?
+  items          StockTransferItem[]
+  franchiseInvoice FranchiseInvoice?
+
+  @@index([status])
+}
+
+model StockTransferItem {
+  id            String         @id @default(cuid())
+  transferId    String
+  transfer      StockTransfer  @relation(fields: [transferId], references: [id])
+  variantId     String
+  variant       ProductVariant @relation(fields: [variantId], references: [id])
+  qtyRequested  Int
+  qtyApproved   Int            @default(0)
+  qtyDispatched Int            @default(0)
+  qtyReceived   Int            @default(0)
+  discrepancy   String?
+}
+
+model StockCount {
+  id          String           @id @default(cuid())
+  number      String           @unique
+  locationId  String
+  location    Location         @relation(fields: [locationId], references: [id])
+  status      String           @default("OPEN") // OPEN | POSTED
+  notes       String?
+  createdById String?
+  createdAt   DateTime         @default(now())
+  postedAt    DateTime?
+  items       StockCountItem[]
+}
+
+model StockCountItem {
+  id         String         @id @default(cuid())
+  countId    String
+  count      StockCount     @relation(fields: [countId], references: [id])
+  variantId  String
+  variant    ProductVariant @relation(fields: [variantId], references: [id])
+  systemQty  Int
+  countedQty Int?
+
+  @@unique([countId, variantId])
+}
+
+// ───────────────────────── Purchasing ─────────────────────────
+
+model Supplier {
+  id           String          @id @default(cuid())
+  code         String          @unique
+  name         String
+  contactName  String?
+  phone        String?
+  email        String?
+  gstin        String?
+  address      String?
+  city         String?
+  state        String?
+  leadTimeDays Int             @default(14)
+  paymentTerms String?         @default("Net 30")
+  category     String? // what they supply, e.g. Leather, Soles, Finished goods
+  active       Boolean         @default(true)
+  createdAt    DateTime        @default(now())
+  products     Product[]
+  materials    RawMaterial[]
+  purchaseOrders PurchaseOrder[]
+  bills        SupplierBill[]
+}
+
+model PurchaseOrder {
+  id           String              @id @default(cuid())
+  number       String              @unique
+  supplierId   String
+  supplier     Supplier            @relation(fields: [supplierId], references: [id])
+  locationId   String // deliver-to
+  location     Location            @relation(fields: [locationId], references: [id])
+  status       String              @default("DRAFT") // DRAFT (requisition) | PENDING_APPROVAL | APPROVED | PARTIALLY_RECEIVED | RECEIVED | CANCELLED
+  expectedDate DateTime?
+  notes        String?
+  subtotal     Int                 @default(0)
+  taxTotal     Int                 @default(0)
+  total        Int                 @default(0)
+  createdById  String?
+  approvedById String?
+  approvedAt   DateTime?
+  createdAt    DateTime            @default(now())
+  items        PurchaseOrderItem[]
+  receipts     GoodsReceipt[]
+  bills        SupplierBill[]
+
+  @@index([status])
+}
+
+model PurchaseOrderItem {
+  id            String          @id @default(cuid())
+  poId          String
+  po            PurchaseOrder   @relation(fields: [poId], references: [id])
+  variantId     String?
+  variant       ProductVariant? @relation(fields: [variantId], references: [id])
+  materialId    String?
+  material      RawMaterial?    @relation(fields: [materialId], references: [id])
+  description   String
+  qty           Float
+  qtyReceived   Float           @default(0)
+  unitCost      Int // paise
+  taxRate       Int             @default(0)
+  grnItems      GoodsReceiptItem[]
+}
+
+model GoodsReceipt {
+  id           String             @id @default(cuid())
+  number       String             @unique
+  poId         String
+  po           PurchaseOrder      @relation(fields: [poId], references: [id])
+  locationId   String
+  notes        String?
+  receivedById String?
+  createdAt    DateTime           @default(now())
+  items        GoodsReceiptItem[]
+}
+
+model GoodsReceiptItem {
+  id          String            @id @default(cuid())
+  grnId       String
+  grn         GoodsReceipt      @relation(fields: [grnId], references: [id])
+  poItemId    String
+  poItem      PurchaseOrderItem @relation(fields: [poItemId], references: [id])
+  qtyReceived Float
+  qtyAccepted Float
+  qtyRejected Float             @default(0)
+}
+
+model SupplierBill {
+  id         String            @id @default(cuid())
+  number     String            @unique
+  supplierId String
+  supplier   Supplier          @relation(fields: [supplierId], references: [id])
+  poId       String?
+  po         PurchaseOrder?    @relation(fields: [poId], references: [id])
+  billNo     String
+  billDate   DateTime
+  dueDate    DateTime
+  subtotal   Int
+  tax        Int
+  total      Int
+  paid       Int               @default(0)
+  status     String            @default("OPEN") // OPEN | PARTIAL | PAID
+  createdAt  DateTime          @default(now())
+  payments   SupplierPayment[]
+}
+
+model SupplierPayment {
+  id        String       @id @default(cuid())
+  billId    String
+  bill      SupplierBill @relation(fields: [billId], references: [id])
+  amount    Int
+  method    String
+  reference String?
+  createdAt DateTime     @default(now())
+}
+
+// ───────────────────────── CRM ─────────────────────────
+
+model Customer {
+  id                 String    @id @default(cuid())
+  code               String    @unique
+  name               String
+  phone              String?   @unique
+  email              String?
+  address            String?
+  city               String?
+  state              String?
+  pincode            String?
+  birthday           DateTime?
+  anniversary        DateTime?
+  preferredLocationId String?
+  preferredCategory  String?
+  preferredSize      String?
+  source             String?   @default("WALK_IN")
+  tags               String? // comma separated
+  status             String    @default("ACTIVE")
+  consentSms         Boolean   @default(false)
+  consentEmail       Boolean   @default(false)
+  consentWhatsapp    Boolean   @default(false)
+  storeCredit        Int       @default(0) // paise
+  loyaltyPoints      Int       @default(0)
+  referredById       String?
+  isDemo             Boolean   @default(false)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  deletedAt          DateTime?
+  sales              Sale[]
+  interactions       CustomerInteraction[]
+  returns            Return[]
+
+  @@index([name])
+}
+
+model CustomerInteraction {
+  id         String    @id @default(cuid())
+  customerId String
+  customer   Customer  @relation(fields: [customerId], references: [id])
+  type       String // NOTE | CALL | COMPLAINT | FEEDBACK | FOLLOW_UP | WARRANTY
+  subject    String
+  body       String?
+  status     String    @default("OPEN") // OPEN | CLOSED
+  rating     Int?
+  dueDate    DateTime?
+  saleId     String?
+  userId     String?
+  createdAt  DateTime  @default(now())
+}
+
+model Lead {
+  id            String         @id @default(cuid())
+  number        String         @unique
+  name          String
+  company       String?
+  phone         String?
+  email         String?
+  city          String?
+  source        String // WEBSITE | FRANCHISE_ENQUIRY | ...
+  type          String         @default("FRANCHISE") // FRANCHISE | RETAIL | DISTRIBUTOR | WHOLESALE
+  requirement   String?
+  expectedValue Int            @default(0)
+  stage         String         @default("NEW") // NEW | CONTACTED | QUALIFIED | MEETING | PROPOSAL | NEGOTIATION | APPROVED | CONVERTED | LOST
+  assignedToId  String?
+  nextFollowUp  DateTime?
+  notes         String?
+  lostReason    String?
+  convertedRef  String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  activities    LeadActivity[]
+}
+
+model LeadActivity {
+  id        String   @id @default(cuid())
+  leadId    String
+  lead      Lead     @relation(fields: [leadId], references: [id])
+  note      String
+  fromStage String?
+  toStage   String?
+  userId    String?
+  createdAt DateTime @default(now())
+}
+
+// ───────────────────────── Sales & POS ─────────────────────────
+
+model CashShift {
+  id           String    @id @default(cuid())
+  locationId   String
+  location     Location  @relation(fields: [locationId], references: [id])
+  userId       String
+  openingCash  Int
+  closingCash  Int?
+  expectedCash Int?
+  difference   Int?
+  openedAt     DateTime  @default(now())
+  closedAt     DateTime?
+}
+
+model Sale {
+  id             String     @id @default(cuid())
+  number         String     @unique // GST invoice number
+  idempotencyKey String     @unique
+  locationId     String
+  location       Location   @relation(fields: [locationId], references: [id])
+  customerId     String?
+  customer       Customer?  @relation(fields: [customerId], references: [id])
+  cashierId      String?
+  channel        String     @default("POS") // POS | ONLINE
+  status         String     @default("COMPLETED") // COMPLETED | PARTIALLY_RETURNED | RETURNED
+  subtotal       Int // sum of unit price * qty (tax inclusive) before discounts
+  discountTotal  Int        @default(0)
+  taxTotal       Int        @default(0)
+  total          Int // amount payable (tax inclusive)
+  costTotal      Int        @default(0)
+  promotionId    String?
+  promotion      Promotion? @relation(fields: [promotionId], references: [id])
+  couponCode     String?
+  notes          String?
+  createdAt      DateTime   @default(now())
+  items          SaleItem[]
+  payments       Payment[]
+  returns        Return[]
+
+  @@index([locationId, createdAt])
+  @@index([customerId])
+  @@index([createdAt])
+}
+
+model SaleItem {
+  id          String         @id @default(cuid())
+  saleId      String
+  sale        Sale           @relation(fields: [saleId], references: [id])
+  variantId   String
+  variant     ProductVariant @relation(fields: [variantId], references: [id])
+  qty         Int
+  unitPrice   Int // tax inclusive
+  discount    Int            @default(0) // total discount on line
+  taxRate     Int
+  taxAmount   Int
+  lineTotal   Int // (unitPrice*qty - discount), tax inclusive
+  unitCost    Int
+  qtyReturned Int            @default(0)
+  returnItems ReturnItem[]
+}
+
+model Payment {
+  id        String   @id @default(cuid())
+  saleId    String
+  sale      Sale     @relation(fields: [saleId], references: [id])
+  method    String // CASH | UPI | DEBIT_CARD | CREDIT_CARD | BANK_TRANSFER | GIFT_CARD | STORE_CREDIT
+  amount    Int
+  reference String? // UPI ref / last 4 digits only. Never full card numbers.
+  createdAt DateTime @default(now())
+}
+
+model Return {
+  id           String       @id @default(cuid())
+  number       String       @unique
+  saleId       String
+  sale         Sale         @relation(fields: [saleId], references: [id])
+  customerId   String?
+  customer     Customer?    @relation(fields: [customerId], references: [id])
+  locationId   String
+  reason       String
+  resolution   String // REFUND | STORE_CREDIT | EXCHANGE
+  refundMethod String?
+  amount       Int // total refunded/credited, tax inclusive
+  taxAmount    Int
+  costAmount   Int          @default(0)
+  notes        String?
+  createdById  String?
+  createdAt    DateTime     @default(now())
+  items        ReturnItem[]
+}
+
+model ReturnItem {
+  id         String         @id @default(cuid())
+  returnId   String
+  ret        Return         @relation(fields: [returnId], references: [id])
+  saleItemId String
+  saleItem   SaleItem       @relation(fields: [saleItemId], references: [id])
+  variantId  String
+  variant    ProductVariant @relation(fields: [variantId], references: [id])
+  qty        Int
+  condition  String // SELLABLE | DAMAGED | QUARANTINE
+  amount     Int
+}
+
+// ───────────────────────── Marketing ─────────────────────────
+
+model Campaign {
+  id          String      @id @default(cuid())
+  name        String
+  type        String // FESTIVAL | SEASONAL | LAUNCH | LOYALTY | WIN_BACK
+  description String?
+  audience    String? // segment key, e.g. VIP, AT_RISK, ALL
+  channel     String? // IN_STORE | SMS | EMAIL | WHATSAPP | SOCIAL
+  startDate   DateTime
+  endDate     DateTime
+  budget      Int         @default(0)
+  status      String      @default("DRAFT") // DRAFT | PENDING_APPROVAL | APPROVED | COMPLETED | CANCELLED
+  createdById String?
+  approvedById String?
+  createdAt   DateTime    @default(now())
+  promotions  Promotion[]
+}
+
+model Promotion {
+  id          String    @id @default(cuid())
+  name        String
+  code        String?   @unique // coupon code; null = automatic promotion
+  type        String // PERCENT | FIXED
+  value       Int // percent (e.g. 10) or paise
+  scope       String    @default("ALL") // ALL | CATEGORY | PRODUCT
+  categoryId  String?
+  category    Category? @relation(fields: [categoryId], references: [id])
+  productId   String?
+  product     Product?  @relation(fields: [productId], references: [id])
+  minOrder    Int       @default(0)
+  maxDiscount Int       @default(0) // 0 = no cap
+  locationIds String? // comma separated; null = all locations
+  startDate   DateTime
+  endDate     DateTime
+  status      String    @default("DRAFT") // DRAFT | PENDING_APPROVAL | APPROVED | CANCELLED
+  campaignId  String?
+  campaign    Campaign? @relation(fields: [campaignId], references: [id])
+  createdAt   DateTime  @default(now())
+  sales       Sale[]
+}
+
+model Event {
+  id          String    @id @default(cuid())
+  title       String
+  type        String // FESTIVAL | STORE | LAUNCH | PROMOTION | FRANCHISE | TARGET | DEADLINE | CORPORATE
+  startDate   DateTime
+  endDate     DateTime?
+  locationId  String?
+  description String?
+  recurring   Boolean   @default(false) // repeats yearly
+  createdAt   DateTime  @default(now())
+
+  @@index([startDate])
+}
+
+// ───────────────────────── Franchise ─────────────────────────
+
+model Franchise {
+  id               String    @id @default(cuid())
+  code             String    @unique
+  name             String
+  ownerName        String
+  legalEntity      String?
+  gstin            String?
+  phone            String?
+  email            String?
+  address          String?
+  city             String?
+  state            String?
+  pincode          String?
+  model            String    @default("FOFO") // FOFO | FOCO
+  franchiseFee     Int       @default(0)
+  securityDeposit  Int       @default(0)
+  royaltyPercent   Int       @default(0)
+  approvedCategories String? // comma separated category codes
+  stage            String    @default("ENQUIRY") // ENQUIRY | APPLICATION | VERIFICATION | APPROVED | AGREEMENT | SETUP | ACTIVE | SUSPENDED | TERMINATED
+  agreementStart   DateTime?
+  agreementEnd     DateTime?
+  openingDate      DateTime?
+  regionId         String?
+  region           Region?   @relation(fields: [regionId], references: [id])
+  notes            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  location         Location?
+  invoices         FranchiseInvoice[]
+}
+
+model FranchiseInvoice {
+  id          String             @id @default(cuid())
+  number      String             @unique
+  franchiseId String
+  franchise   Franchise          @relation(fields: [franchiseId], references: [id])
+  transferId  String?            @unique
+  transfer    StockTransfer?     @relation(fields: [transferId], references: [id])
+  type        String // STOCK | ROYALTY | FEE
+  subtotal    Int
+  tax         Int
+  total       Int
+  paid        Int                @default(0)
+  dueDate     DateTime
+  status      String             @default("OPEN") // OPEN | PARTIAL | PAID
+  createdAt   DateTime           @default(now())
+  payments    FranchisePayment[]
+}
+
+model FranchisePayment {
+  id        String           @id @default(cuid())
+  invoiceId String
+  invoice   FranchiseInvoice @relation(fields: [invoiceId], references: [id])
+  amount    Int
+  method    String
+  reference String?
+  createdAt DateTime         @default(now())
+}
+
+// ───────────────────────── HR & payroll ─────────────────────────
+
+model Employee {
+  id               String    @id @default(cuid())
+  code             String    @unique
+  name             String
+  phone            String?
+  email            String?
+  address          String?
+  emergencyContact String?
+  designation      String
+  department       String
+  locationId       String
+  location         Location  @relation(fields: [locationId], references: [id])
+  managerId        String?
+  userId           String?   @unique
+  user             User?     @relation(fields: [userId], references: [id])
+  joiningDate      DateTime
+  exitDate         DateTime?
+  employmentType   String    @default("FULL_TIME") // FULL_TIME | PART_TIME | CONTRACT
+  basicSalary      Int // monthly, paise
+  allowances       Int       @default(0) // monthly, paise
+  commissionPct    Int       @default(0) // percent of own sales
+  bankAccount      String? // restricted: only payroll.view sees it
+  ifsc             String?
+  pan              String?
+  shiftStart       String    @default("10:00")
+  shiftEnd         String    @default("20:00")
+  status           String    @default("ACTIVE") // ACTIVE | ON_LEAVE | EXITED
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  attendance       Attendance[]
+  leaves           LeaveRequest[]
+  payslips         Payslip[]
+}
+
+model Attendance {
+  id         String    @id @default(cuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  date       String // YYYY-MM-DD (IST)
+  checkIn    DateTime?
+  checkOut   DateTime?
+  status     String    @default("PRESENT") // PRESENT | ABSENT | HALF_DAY | LEAVE | WEEK_OFF
+  lateMinutes     Int  @default(0)
+  overtimeMinutes Int  @default(0)
+
+  @@unique([employeeId, date])
+}
+
+model LeaveRequest {
+  id           String   @id @default(cuid())
+  employeeId   String
+  employee     Employee @relation(fields: [employeeId], references: [id])
+  type         String // CASUAL | SICK | EARNED | UNPAID
+  fromDate     String
+  toDate       String
+  days         Int
+  reason       String?
+  status       String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  approvedById String?
+  createdAt    DateTime @default(now())
+}
+
+model PayrollRun {
+  id           String    @id @default(cuid())
+  month        String // YYYY-MM
+  locationId   String? // null = all locations in scope
+  status       String    @default("DRAFT") // DRAFT | APPROVED | PAID
+  totalGross   Int       @default(0)
+  totalNet     Int       @default(0)
+  createdById  String?
+  approvedById String?
+  createdAt    DateTime  @default(now())
+  approvedAt   DateTime?
+  paidAt       DateTime?
+  payslips     Payslip[]
+
+  @@unique([month, locationId])
+}
+
+model Payslip {
+  id           String     @id @default(cuid())
+  runId        String
+  run          PayrollRun @relation(fields: [runId], references: [id])
+  employeeId   String
+  employee     Employee   @relation(fields: [employeeId], references: [id])
+  workingDays  Int
+  paidDays     Int
+  lopDays      Int
+  basic        Int
+  allowances   Int
+  overtimePay  Int
+  commission   Int
+  gross        Int
+  pf           Int
+  esi          Int
+  professionalTax Int
+  tds          Int
+  otherDeductions Int     @default(0)
+  net          Int
+}
+
+// ───────────────────────── Finance ─────────────────────────
+
+model Account {
+  id    String        @id @default(cuid())
+  code  String        @unique
+  name  String
+  type  String // ASSET | LIABILITY | EQUITY | INCOME | EXPENSE
+  lines JournalLine[]
+}
+
+model JournalEntry {
+  id          String        @id @default(cuid())
+  number      String        @unique
+  date        DateTime
+  memo        String
+  refType     String?
+  refId       String?
+  locationId  String?
+  location    Location?     @relation(fields: [locationId], references: [id])
+  createdById String?
+  createdAt   DateTime      @default(now())
+  lines       JournalLine[]
+
+  @@index([date])
+  @@index([refType, refId])
+}
+
+model JournalLine {
+  id        String       @id @default(cuid())
+  entryId   String
+  entry     JournalEntry @relation(fields: [entryId], references: [id])
+  accountId String
+  account   Account      @relation(fields: [accountId], references: [id])
+  debit     Int          @default(0)
+  credit    Int          @default(0)
+
+  @@index([accountId])
+}
+
+model Expense {
+  id          String   @id @default(cuid())
+  number      String   @unique
+  locationId  String
+  location    Location @relation(fields: [locationId], references: [id])
+  category    String // RENT | UTILITIES | MARKETING | TRAVEL | MAINTENANCE | SUPPLIES | OTHER
+  description String
+  amount      Int
+  paidVia     String // CASH | BANK
+  date        DateTime
+  createdById String?
+  createdAt   DateTime @default(now())
+}
+
+// ───────────────────────── Manufacturing ─────────────────────────
+
+model RawMaterial {
+  id          String        @id @default(cuid())
+  code        String        @unique
+  name        String
+  unit        String // sq.ft | pair | metre | kg | piece
+  costPerUnit Int // paise
+  stock       Float         @default(0)
+  minStock    Float         @default(0)
+  supplierId  String?
+  supplier    Supplier?     @relation(fields: [supplierId], references: [id])
+  bomItems    BomItem[]
+  poItems     PurchaseOrderItem[]
+  movements   MaterialMovement[]
+}
+
+model MaterialMovement {
+  id         String      @id @default(cuid())
+  materialId String
+  material   RawMaterial @relation(fields: [materialId], references: [id])
+  type       String // PURCHASE_RECEIPT | PRODUCTION_ISSUE | ADJUSTMENT
+  quantity   Float // signed
+  balanceAfter Float
+  refType    String?
+  refId      String?
+  userId     String?
+  createdAt  DateTime    @default(now())
+}
+
+model BomItem {
+  id         String      @id @default(cuid())
+  productId  String
+  product    Product     @relation(fields: [productId], references: [id])
+  materialId String
+  material   RawMaterial @relation(fields: [materialId], references: [id])
+  qtyPerPair Float
+
+  @@unique([productId, materialId])
+}
+
+model ProductionOrder {
+  id            String                @id @default(cuid())
+  number        String                @unique
+  productId     String
+  product       Product               @relation(fields: [productId], references: [id])
+  destinationId String // warehouse that receives finished goods
+  status        String                @default("PLANNED") // PLANNED | IN_PROGRESS | QC | COMPLETED | CANCELLED
+  plannedDate   DateTime
+  startedAt     DateTime?
+  completedAt   DateTime?
+  notes         String?
+  createdById   String?
+  createdAt     DateTime              @default(now())
+  items         ProductionOrderItem[]
+  inspections   QualityInspection[]
+}
+
+model ProductionOrderItem {
+  id          String          @id @default(cuid())
+  orderId     String
+  order       ProductionOrder @relation(fields: [orderId], references: [id])
+  variantId   String
+  variant     ProductVariant  @relation(fields: [variantId], references: [id])
+  qtyPlanned  Int
+  qtyPassed   Int             @default(0)
+  qtyRejected Int             @default(0)
+}
+
+model QualityInspection {
+  id          String           @id @default(cuid())
+  orderId     String?
+  order       ProductionOrder? @relation(fields: [orderId], references: [id])
+  grnNumber   String?
+  stage       String // INCOMING | IN_PROCESS | FINAL
+  inspected   Int
+  passed      Int
+  rejected    Int
+  defects     String?
+  inspectorId String?
+  createdAt   DateTime         @default(now())
+}
+
+// ───────────────────────── Forecasting ─────────────────────────
+
+model ForecastRun {
+  id           String         @id @default(cuid())
+  modelVersion String
+  asOf         DateTime
+  historyDays  Int
+  notes        String?
+  createdById  String?
+  createdAt    DateTime       @default(now())
+  items        ForecastItem[]
+}
+
+model ForecastItem {
+  id           String         @id @default(cuid())
+  runId        String
+  run          ForecastRun    @relation(fields: [runId], references: [id])
+  variantId    String
+  variant      ProductVariant @relation(fields: [variantId], references: [id])
+  locationId   String
+  method       String
+  dailyRate    Float
+  d7           Float
+  d30          Float
+  d60          Float
+  d90          Float
+  mae          Float?
+  wape         Float?
+  bias         Float?
+  observedDays Int
+  totalSold    Int
+  provisional  Boolean
+  available    Int
+  inbound      Int
+  suggestedQty Int
+  daysOfCover  Float?
+  stockoutRisk String // HIGH | MEDIUM | LOW
+
+  @@index([runId, locationId])
+}
+
+// ───────────────────────── Notifications & automation ─────────────────────────
+
+model Notification {
+  id         String             @id @default(cuid())
+  type       String // LOW_STOCK | TRANSFER | PO_APPROVAL | ...
+  severity   String             @default("INFO") // INFO | WARNING | CRITICAL
+  title      String
+  body       String?
+  link       String?
+  userId     String? // direct recipient
+  permission String? // OR everyone holding this permission ...
+  locationId String? // ... and with access to this location
+  dedupeKey  String?            @unique
+  createdAt  DateTime           @default(now())
+  reads      NotificationRead[]
+
+  @@index([createdAt])
+}
+
+model NotificationRead {
+  notificationId String
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt         DateTime     @default(now())
+
+  @@id([notificationId, userId])
+}
+
+model AutomationRule {
+  id        String    @id @default(cuid())
+  name      String
+  trigger   String // LOW_STOCK | AGREEMENT_EXPIRY | PO_OVERDUE | TARGET_ACHIEVED | FOLLOW_UP_DUE | FRANCHISE_DUES_OVERDUE
+  param     Int       @default(0) // e.g. days before expiry
+  action    String    @default("NOTIFY") // NOTIFY | DRAFT_REPLENISHMENT
+  active    Boolean   @default(true)
+  lastRunAt DateTime?
+  lastResult String?
+}
